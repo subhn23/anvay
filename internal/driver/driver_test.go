@@ -7,25 +7,36 @@ import (
 
 func TestResolveDriversAndOllamaFlags(t *testing.T) {
 	cases := []struct {
-		name        string
-		usesOllama  bool
+		name       string
+		model      string
+		usesOllama bool
 	}{
-		{"pi", true},
-		{"omp", true},
-		{"claude", false},
-		{"agy", false},
+		{"pi", "mimo-v2.6:9b", true},
+		{"pi", "anthropic/claude-sonnet", false},
+		{"omp", "gemma4:12b-mlx", true},
+		{"opencode", "ollama/mimo-v2.6:9b", true},
+		{"opencode", "openai/gpt-4o", false},
+		{"claude", "sonnet", false},
+		{"agy", "", false},
 	}
 	for _, tc := range cases {
 		drv, err := Resolve(tc.name)
 		if err != nil {
 			t.Fatalf("Resolve(%s): %v", tc.name, err)
 		}
-		if drv.UsesLocalOllama() != tc.usesOllama {
-			t.Fatalf("%s UsesLocalOllama=%v, want %v", tc.name, drv.UsesLocalOllama(), tc.usesOllama)
+		if drv.UsesLocalOllamaFor(tc.model) != tc.usesOllama {
+			t.Fatalf("%s(%s) UsesLocalOllamaFor=%v, want %v", tc.name, tc.model, drv.UsesLocalOllamaFor(tc.model), tc.usesOllama)
 		}
 	}
 	if _, err := Resolve("unknown"); err == nil {
 		t.Fatalf("expected error for unknown driver")
+	}
+}
+
+func TestExtractOpenCodeJSONL(t *testing.T) {
+	raw := "{\"type\":\"step_start\"}\n{\"type\":\"text\",\"part\":{\"text\":\"hello \"}}\n{\"type\":\"text\",\"part\":{\"text\":\"world\"}}\n"
+	if got := extractOpenCodeJSONL(raw); got != "hello world" {
+		t.Fatalf("got %q", got)
 	}
 }
 

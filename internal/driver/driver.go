@@ -38,10 +38,11 @@ type Result struct {
 	Model      string
 }
 
-// Driver abstracts CLI coding harnesses (pi, omp, claude, agy, mock).
+// Driver abstracts CLI coding harnesses (pi, omp, opencode, claude, agy).
 type Driver interface {
 	Name() string
 	UsesLocalOllama() bool
+	UsesLocalOllamaFor(model string) bool
 	Available() (string, bool)
 	Run(ctx context.Context, req Request) (Result, error)
 }
@@ -53,12 +54,14 @@ func Resolve(name string) (Driver, error) {
 		return &PiDriver{}, nil
 	case "omp":
 		return &OmpDriver{}, nil
+	case "opencode":
+		return &OpenCodeDriver{}, nil
 	case "claude":
 		return &ClaudeDriver{}, nil
 	case "agy":
 		return &AgyDriver{}, nil
 	default:
-		return nil, fmt.Errorf("unknown driver %q (supported: pi, omp, claude, agy)", name)
+		return nil, fmt.Errorf("unknown driver %q (supported: pi, omp, opencode, claude, agy)", name)
 	}
 }
 
@@ -170,8 +173,9 @@ func runStreamingCommand(ctx context.Context, bin string, args []string, workDir
 // PiDriver invokes the pi coding agent in ephemeral non-interactive print mode.
 type PiDriver struct{}
 
-func (d *PiDriver) Name() string          { return "pi" }
-func (d *PiDriver) UsesLocalOllama() bool { return true }
+func (d *PiDriver) Name() string                      { return "pi" }
+func (d *PiDriver) UsesLocalOllama() bool             { return true }
+func (d *PiDriver) UsesLocalOllamaFor(m string) bool  { return isLikelyLocalModel(m, true) }
 func (d *PiDriver) Available() (string, bool) {
 	return FindBinary("pi")
 }
@@ -216,11 +220,12 @@ func (d *PiDriver) Run(ctx context.Context, req Request) (Result, error) {
 	}, err
 }
 
-// OmpDriver invokes omp in non-interactive mode.
+// OmpDriver invokes omp in ephemeral non-interactive print mode.
 type OmpDriver struct{}
 
-func (d *OmpDriver) Name() string          { return "omp" }
-func (d *OmpDriver) UsesLocalOllama() bool { return true }
+func (d *OmpDriver) Name() string                     { return "omp" }
+func (d *OmpDriver) UsesLocalOllama() bool            { return true }
+func (d *OmpDriver) UsesLocalOllamaFor(m string) bool { return isLikelyLocalModel(m, true) }
 func (d *OmpDriver) Available() (string, bool) {
 	return FindBinary("omp")
 }
@@ -233,10 +238,62 @@ func (d *OmpDriver) Run(ctx context.Context, req Request) (Result, error) {
 	runCtx, cancel := withTimeout(ctx, req.Timeout)
 	defer cancel()
 
-	args := []string{"-p"}
-	if req.ReadOnly {
-		args = append(args, "--plan")
+	args := []string{"-p", "--no-session", "--mode=text"}
+	if req.WorkDir != "" {
+		args = append(args, "--cwd="+req.WorkDir)
 	}
+	if req.Model != "" {
+		args = append(args, "--model="+req.Model)
+	}
+	if req.ReadOnly && len(req.Tools) == 0 {
+		args = append(args, "--no-tools", "--tools=read,grep,find,ls")
+	} else if len(req.Tools) > 0 {
+		args = append(args, "--no-tools", "--tools="+strings.Join(req.Tools, ","))
+	}
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		args = append(args, "--system-prompt="+req.SystemPrompt)
+	}
+	args = append(args, req.Prompt)
+
+	extraEnv := map[string]string{
+		"OLLAMA_MAX_LOADED_MODELS": "1",
+	}
+	if req.NumCtx > 0 {
+		extraEnv["OLLAMA_CONTEXT_LENGTH"] = fmt.Sprintf("%d", req.NumCtx)
+	}
+
+	start := time.Now()
+	out, code, err := runStreamingCommand(runCtx, bin, args, req.WorkDir, extraEnv, req.OnOutput)
+	return Result{
+		Output:     out,
+		ExitCode:   code,
+		Duration:   time.Since(start),
+		DriverName: d.Name(),
+		Model:      req.Model,
+	}, err
+}
+
+// OpenCodeDriver invokes opencode run headlessly in isolated archived mode.
+type OpenCodeDriver struct{}
+
+func (d *OpenCodeDriver) Name() string          { return "opencode" }
+func (d *OpenCodeDriver) UsesLocalOllama() bool { return false }
+func (d *OpenCodeDriver) UsesLocalOllamaFor(m string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(m)), "ollama/")
+}
+func (d *OpenCodeDriver) Available() (string, bool) {
+	return FindBinary("opencode")
+}
+
+func (d *OpenCodeDriver) Run(ctx context.Context, req Request) (Result, error) {
+	bin, ok := d.Available()
+	if !ok {
+		return Result{DriverName: d.Name(), Model: req.Model}, fmt.Errorf("opencode binary not found")
+	}
+	runCtx, cancel := withTimeout(ctx, req.Timeout)
+	defer cancel()
+
+	args := []string{"run", "--standalone", "--archived", "--auto", "--format", "json"}
 	if req.Model != "" {
 		args = append(args, "--model", req.Model)
 	}
@@ -244,12 +301,23 @@ func (d *OmpDriver) Run(ctx context.Context, req Request) (Result, error) {
 	if strings.TrimSpace(req.SystemPrompt) != "" {
 		prompt = req.SystemPrompt + "\n\n" + prompt
 	}
+	if req.ReadOnly {
+		prompt = "[READ-ONLY CONSTRAINT: Do not modify, create, or delete any files.]\n\n" + prompt
+	}
 	args = append(args, prompt)
 
+	extraEnv := map[string]string{}
+	if d.UsesLocalOllamaFor(req.Model) {
+		extraEnv["OLLAMA_MAX_LOADED_MODELS"] = "1"
+		if req.NumCtx > 0 {
+			extraEnv["OLLAMA_CONTEXT_LENGTH"] = fmt.Sprintf("%d", req.NumCtx)
+		}
+	}
+
 	start := time.Now()
-	out, code, err := runStreamingCommand(runCtx, bin, args, req.WorkDir, nil, req.OnOutput)
+	out, code, err := runStreamingCommand(runCtx, bin, args, req.WorkDir, extraEnv, req.OnOutput)
 	return Result{
-		Output:     out,
+		Output:     extractOpenCodeJSONL(out),
 		ExitCode:   code,
 		Duration:   time.Since(start),
 		DriverName: d.Name(),
@@ -260,8 +328,9 @@ func (d *OmpDriver) Run(ctx context.Context, req Request) (Result, error) {
 // ClaudeDriver invokes Claude Code CLI headlessly.
 type ClaudeDriver struct{}
 
-func (d *ClaudeDriver) Name() string          { return "claude" }
-func (d *ClaudeDriver) UsesLocalOllama() bool { return false }
+func (d *ClaudeDriver) Name() string                     { return "claude" }
+func (d *ClaudeDriver) UsesLocalOllama() bool            { return false }
+func (d *ClaudeDriver) UsesLocalOllamaFor(_ string) bool { return false }
 func (d *ClaudeDriver) Available() (string, bool) {
 	return FindBinary("claude")
 }
@@ -306,8 +375,9 @@ func (d *ClaudeDriver) Run(ctx context.Context, req Request) (Result, error) {
 // AgyDriver invokes Antigravity CLI headlessly.
 type AgyDriver struct{}
 
-func (d *AgyDriver) Name() string          { return "agy" }
-func (d *AgyDriver) UsesLocalOllama() bool { return false }
+func (d *AgyDriver) Name() string                     { return "agy" }
+func (d *AgyDriver) UsesLocalOllama() bool            { return false }
+func (d *AgyDriver) UsesLocalOllamaFor(_ string) bool { return false }
 func (d *AgyDriver) Available() (string, bool) {
 	return FindBinary("agy")
 }
@@ -358,4 +428,45 @@ func extractJSONText(raw string) string {
 		}
 	}
 	return raw
+}
+
+func extractOpenCodeJSONL(raw string) string {
+	var parts []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if part, ok := ev["part"].(map[string]any); ok {
+			if txt, ok := part["text"].(string); ok && txt != "" {
+				parts = append(parts, txt)
+				continue
+			}
+		}
+		for _, k := range []string{"text", "delta", "content", "result", "response"} {
+			if txt, ok := ev[k].(string); ok && txt != "" {
+				parts = append(parts, txt)
+				break
+			}
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "")
+	}
+	return extractJSONText(raw)
+}
+
+func isLikelyLocalModel(model string, defaultLocal bool) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return defaultLocal
+	}
+	if strings.HasPrefix(m, "anthropic/") || strings.HasPrefix(m, "openai/") || strings.HasPrefix(m, "google/") || strings.HasPrefix(m, "openrouter/") {
+		return false
+	}
+	return true
 }

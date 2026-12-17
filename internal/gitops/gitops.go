@@ -106,3 +106,38 @@ func SwitchBranch(ctx context.Context, repoPath, branch string) error {
 	_, err := runGit(ctx, repoPath, "checkout", branch)
 	return err
 }
+
+// EnsureWorktree creates an isolated git worktree at worktreePath for branch `anvay/<taskID>`.
+func EnsureWorktree(ctx context.Context, repoPath, worktreePath, taskID, baseBranch string) (string, error) {
+	branch := "anvay/" + strings.ToLower(strings.ReplaceAll(taskID, " ", "-"))
+	if _, err := runGit(ctx, worktreePath, "rev-parse", "--is-inside-work-tree"); err == nil {
+		return branch, nil
+	}
+	if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", branch); err == nil {
+		_, err = runGit(ctx, repoPath, "worktree", "add", worktreePath, branch)
+		return branch, err
+	}
+	if baseBranch != "" {
+		if _, err := runGit(ctx, repoPath, "rev-parse", "--verify", baseBranch); err == nil {
+			_, err = runGit(ctx, repoPath, "worktree", "add", "-b", branch, worktreePath, baseBranch)
+			return branch, err
+		}
+	}
+	_, err := runGit(ctx, repoPath, "worktree", "add", "-b", branch, worktreePath)
+	return branch, err
+}
+
+func RemoveWorktree(ctx context.Context, repoPath, worktreePath string) error {
+	_, err := runGit(ctx, repoPath, "worktree", "remove", "--force", worktreePath)
+	return err
+}
+
+func MergeFastForwardOrMerge(ctx context.Context, repoPath, branch, baseBranch string) error {
+	if baseBranch != "" {
+		if _, err := runGit(ctx, repoPath, "checkout", baseBranch); err != nil {
+			return err
+		}
+	}
+	_, err := runGit(ctx, repoPath, "merge", "--no-ff", branch, "-m", "merge: "+branch)
+	return err
+}

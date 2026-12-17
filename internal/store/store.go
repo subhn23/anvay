@@ -65,6 +65,14 @@ type RunRecord struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// Lesson captures reusable module/project knowledge across isolated agent sessions.
+type Lesson struct {
+	ID        int64     `json:"id"`
+	Module    string    `json:"module"`
+	TaskID    string    `json:"task_id,omitempty"`
+	Content   string    `json:"content"`
+	CreatedAt time.Time `json:"created_at"`
+}
 type Store struct {
 	db *sql.DB
 }
@@ -124,8 +132,16 @@ func (s *Store) migrate() error {
 			created_at TEXT NOT NULL,
 			FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 		);`,
+		`CREATE TABLE IF NOT EXISTS lessons (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			module TEXT NOT NULL DEFAULT '',
+			task_id TEXT NOT NULL DEFAULT '',
+			content TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_status_prio ON tasks(status, priority, seq);`,
 		`CREATE INDEX IF NOT EXISTS idx_runs_task ON runs(task_id, id DESC);`,
+		`CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module, id DESC);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
@@ -360,6 +376,73 @@ func (s *Store) ListRuns(taskID string, limit int) ([]RunRecord, error) {
 		}
 		r.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AppendTaskNote(id, note string) error {
+	t, err := s.GetTask(id)
+	if err != nil {
+		return err
+	}
+	combined := strings.TrimSpace(t.BlockedNote)
+	if combined != "" {
+		combined += "\n"
+	}
+	combined += strings.TrimSpace(note)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = s.db.Exec(`UPDATE tasks SET blocked_note = ?, updated_at = ? WHERE id = ?`, combined, now, id)
+	return err
+}
+
+func (s *Store) AddLesson(module, taskID, content string) (*Lesson, error) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil, fmt.Errorf("lesson content is required")
+	}
+	now := time.Now().UTC()
+	res, err := s.db.Exec(
+		`INSERT INTO lessons (module, task_id, content, created_at) VALUES (?, ?, ?, ?)`,
+		strings.TrimSpace(module), strings.TrimSpace(taskID), content, now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &Lesson{
+		ID:        id,
+		Module:    strings.TrimSpace(module),
+		TaskID:    strings.TrimSpace(taskID),
+		Content:   content,
+		CreatedAt: now,
+	}, nil
+}
+
+func (s *Store) ListLessons(module string, limit int) ([]Lesson, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var rows *sql.Rows
+	var err error
+	if strings.TrimSpace(module) != "" {
+		rows, err = s.db.Query(`SELECT id, module, task_id, content, created_at FROM lessons WHERE module = ? OR module = '' ORDER BY id DESC LIMIT ?`, strings.TrimSpace(module), limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, module, task_id, content, created_at FROM lessons ORDER BY id DESC LIMIT ?`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Lesson
+	for rows.Next() {
+		var l Lesson
+		var ts string
+		if err := rows.Scan(&l.ID, &l.Module, &l.TaskID, &l.Content, &ts); err != nil {
+			return nil, err
+		}
+		l.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+		out = append(out, l)
 	}
 	return out, rows.Err()
 }

@@ -68,4 +68,20 @@ func TestStoreTaskLifecycleAndDependencies(t *testing.T) {
 	if got.Status != StatusOpen {
 		t.Fatalf("expected open after ReopenTask, got %s", got.Status)
 	}
+
+	if err := st.AppendTaskNote(t2.ID, "handover note 1"); err != nil {
+		t.Fatalf("AppendTaskNote: %v", err)
+	}
+	got, _ = st.GetTask(t2.ID)
+	if got.BlockedNote != "handover note 1" {
+		t.Fatalf("expected handover note, got %q", got.BlockedNote)
+	}
+
+	if _, err := st.AddLesson("core", t1.ID, "Never use float64 for currency"); err != nil {
+		t.Fatalf("AddLesson: %v", err)
+	}
+	lessons, err := st.ListLessons("core", 10)
+	if err != nil || len(lessons) != 1 {
+		t.Fatalf("ListLessons: len=%d err=%v", len(lessons), err)
+	}
 }
