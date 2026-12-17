@@ -2,7 +2,7 @@
 
 **`anvay`** is a multi-harness, role-isolated TDD orchestrator with a detachable/re-attachable terminal UI and a 24×7 background daemon.
 
-It is designed for constrained local hardware (such as a 24 GB Apple Silicon Mac running Ollama) **and** mixed cloud/local harnesses—supporting **`pi`**, **`omp`**, **`claude`**, and **`agy`** behind one standard, repo-local workflow.
+It is designed for constrained local hardware (such as a 24 GB Apple Silicon Mac running Ollama) **and** mixed cloud/local harnesses—supporting **`pi`**, **`omp`**, **`opencode`**, **`claude`**, and **`agy`** behind one standard, repo-local workflow.
 
 ## Why `anvay`
 
@@ -19,8 +19,10 @@ Instead of compressing long conversations inside a single session where assumpti
 - **Detachable / Re-attachable Bubble Tea TUI**: Press `D` (or `q` → `[d]`) to detach the UI while the background daemon continues running 24×7. Run `anvay` again anytime to reattach to the live serial pipeline, logs, contracts, and diffs. Or choose `[s] Stop entire process` (or `anvay stop`) to shut down the daemon cleanly.
 - **Multi-Project 24×7 Scheduler**: Register all your repos (`anvay init`) in `~/.config/anvay/projects.json`.
 - **Global Ollama Hardware Lock**: Local Ollama turns (`pi`, `omp`) acquire `~/.local/state/anvay/ollama.lock` so `OLLAMA_MAX_LOADED_MODELS=1` never thrashes unified memory across projects.
-- **Pluggable Harnesses**: Route each stage independently to `pi`, `omp`, `claude`, or `agy` in `.anvay/config.yaml` (or override per task).
-- **Tool-Agnostic SQLite Queue**: `.anvay/tasks.db` + `anvay task ... --json` works seamlessly for humans and any coding agent.
+- **Pluggable Harnesses**: Route each stage independently to `pi`, `omp`, `opencode`, `claude`, or `agy` in `.anvay/config.yaml` (or override per task).
+- **Deterministic Context Compression (`ctxbudget`)**: Strips ANSI noise, deduplicates repeated lines, and preserves error diagnostics + head/tail within strict token budgets with zero LLM calls.
+- **Git Worktree Isolation & Module Lessons**: Optional per-task worktrees (`.anvay/worktrees/<task>`) and module lesson capture (`anvay lesson add`).
+- **Stdio MCP Server + Auto-Scaffolding**: `anvay mcp` and `anvay scaffold` wire `.mcp.json`, `opencode.json`, and `.anvay/AGENT_FLOW.md` so any agent (`pi`, `omp`, `opencode`, `claude`, `agy`) shares the exact same SQLite queue, contracts, and lessons.
 
 ## Quick Start
 

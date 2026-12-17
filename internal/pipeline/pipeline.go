@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/subhn23/anvay/internal/config"
+	"github.com/subhn23/anvay/internal/ctxbudget"
 	"github.com/subhn23/anvay/internal/driver"
 	"github.com/subhn23/anvay/internal/gitops"
 	"github.com/subhn23/anvay/internal/lock"
@@ -97,32 +98,48 @@ func (e *Engine) ExecuteTask(ctx context.Context, task *store.Task) error {
 	runDir := filepath.Join(config.RunsDir(e.RepoPath), task.ID)
 	_ = os.MkdirAll(runDir, 0o755)
 
+	workDir := e.RepoPath
 	origBranch := ""
+	taskBranch := ""
+	useWorktree := false
 	useGit := gitops.IsGitRepo(ctx, e.RepoPath)
 	if useGit {
 		origBranch, _ = gitops.CurrentBranch(ctx, e.RepoPath)
-		if e.Config.Git.IsolatedBranch {
+		if e.Config.Git.UseWorktree {
+			wtPath := filepath.Join(config.RepoDir(e.RepoPath), "worktrees", task.ID)
+			branch, err := gitops.EnsureWorktree(ctx, e.RepoPath, wtPath, task.ID, e.Config.Git.BaseBranch)
+			if err != nil {
+				return e.block(task.ID, "", origBranch, fmt.Sprintf("prepare worktree: %v", err))
+			}
+			workDir = wtPath
+			taskBranch = branch
+			useWorktree = true
+			_ = e.Store.UpdateStage(task.ID, "init", branch, "")
+		} else if e.Config.Git.IsolatedBranch {
 			branch, err := gitops.EnsureTaskBranch(ctx, e.RepoPath, task.ID, e.Config.Git.BaseBranch)
 			if err != nil {
-				return e.block(task.ID, origBranch, fmt.Sprintf("prepare branch: %v", err))
+				return e.block(task.ID, "", origBranch, fmt.Sprintf("prepare branch: %v", err))
 			}
+			taskBranch = branch
 			_ = e.Store.UpdateStage(task.ID, "init", branch, "")
 		}
 	}
 
+	lessons, _ := e.Store.ListLessons(task.Module, 5)
+
 	// Stage 0: Contract Lock
 	contractRel := filepath.Join(config.RepoDirName, config.ContractsDirName, task.ID+".md")
 	contractAbs := filepath.Join(e.RepoPath, contractRel)
-	contractText, err := e.runContractStage(ctx, task, contractRel, contractAbs, runDir)
+	contractText, err := e.runContractStage(ctx, workDir, task, contractRel, contractAbs, runDir, lessons)
 	if err != nil {
-		return e.block(task.ID, origBranch, err.Error())
+		return e.block(task.ID, workDirIfWT(useWorktree, workDir), origBranch, err.Error())
 	}
 	_ = e.Store.UpdateStage(task.ID, string(store.StageRed), "", contractRel)
 
 	// Stage 1: Red (Failing Tests)
-	redErr, err := e.runRedStage(ctx, task, contractText, runDir)
+	redErr, err := e.runRedStage(ctx, workDir, task, contractText, runDir, lessons)
 	if err != nil {
-		return e.block(task.ID, origBranch, err.Error())
+		return e.block(task.ID, workDirIfWT(useWorktree, workDir), origBranch, err.Error())
 	}
 
 	// Stage 2 + 3: Green <-> Audit loop
@@ -135,15 +152,15 @@ func (e *Engine) ExecuteTask(ctx context.Context, task *store.Task) error {
 	approved := false
 
 	for auditRound := 1; auditRound <= maxAudit; auditRound++ {
-		gateOut, err := e.runGreenStage(ctx, task, contractText, auditFeedback, runDir)
+		gateOut, err := e.runGreenStage(ctx, workDir, task, contractText, auditFeedback, runDir, lessons)
 		if err != nil {
-			return e.block(task.ID, origBranch, err.Error())
+			return e.block(task.ID, workDirIfWT(useWorktree, workDir), origBranch, err.Error())
 		}
 		lastGateOut = gateOut
 
-		ok, violations, err := e.runAuditStage(ctx, task, contractText, lastGateOut, runDir)
+		ok, violations, err := e.runAuditStage(ctx, workDir, task, contractText, lastGateOut, runDir)
 		if err != nil {
-			return e.block(task.ID, origBranch, err.Error())
+			return e.block(task.ID, workDirIfWT(useWorktree, workDir), origBranch, err.Error())
 		}
 		if ok {
 			approved = true
@@ -153,13 +170,20 @@ func (e *Engine) ExecuteTask(ctx context.Context, task *store.Task) error {
 	}
 
 	if !approved {
-		return e.block(task.ID, origBranch, "audit rejected after max review cycles: "+auditFeedback)
+		return e.block(task.ID, workDirIfWT(useWorktree, workDir), origBranch, "audit rejected after max review cycles: "+auditFeedback)
 	}
 
 	// Stage 4: Commit
-	sha, err := e.runCommitStage(ctx, task, useGit, runDir)
+	sha, err := e.runCommitStage(ctx, workDir, task, useGit, runDir)
 	if err != nil {
-		return e.block(task.ID, origBranch, err.Error())
+		return e.block(task.ID, workDirIfWT(useWorktree, workDir), origBranch, err.Error())
+	}
+
+	if useWorktree {
+		_ = gitops.RemoveWorktree(ctx, e.RepoPath, workDir)
+	}
+	if useGit && e.Config.Git.AutoMerge && taskBranch != "" {
+		_ = gitops.MergeFastForwardOrMerge(ctx, e.RepoPath, taskBranch, e.Config.Git.BaseBranch)
 	}
 
 	if err := e.Store.CompleteTask(task.ID, sha); err != nil {
@@ -175,9 +199,18 @@ func (e *Engine) ExecuteTask(ctx context.Context, task *store.Task) error {
 	return nil
 }
 
-func (e *Engine) block(taskID, origBranch, reason string) error {
+func workDirIfWT(useWT bool, wt string) string {
+	if useWT {
+		return wt
+	}
+	return ""
+}
+
+func (e *Engine) block(taskID, wtPath, origBranch, reason string) error {
 	_ = e.Store.BlockTask(taskID, reason)
-	if origBranch != "" && e.Config.Git.IsolatedBranch {
+	if wtPath != "" {
+		_ = gitops.RemoveWorktree(context.Background(), e.RepoPath, wtPath)
+	} else if origBranch != "" && e.Config.Git.IsolatedBranch {
 		_ = gitops.SwitchBranch(context.Background(), e.RepoPath, origBranch)
 	}
 	e.emit(Event{
@@ -190,7 +223,7 @@ func (e *Engine) block(taskID, origBranch, reason string) error {
 	return fmt.Errorf("task %s blocked: %s", taskID, reason)
 }
 
-func (e *Engine) runContractStage(ctx context.Context, task *store.Task, contractRel, contractAbs, runDir string) (string, error) {
+func (e *Engine) runContractStage(ctx context.Context, workDir string, task *store.Task, contractRel, contractAbs, runDir string, lessons []store.Lesson) (string, error) {
 	if existing, err := os.ReadFile(contractAbs); err == nil && strings.TrimSpace(string(existing)) != "" {
 		_ = e.Store.UpdateStage(task.ID, string(store.StageContract), "", contractRel)
 		e.emit(Event{
@@ -205,9 +238,9 @@ func (e *Engine) runContractStage(ctx context.Context, task *store.Task, contrac
 
 	stageCfg := e.stageForTask(task, e.Config.Stages.Contract)
 	_ = e.Store.UpdateStage(task.ID, string(store.StageContract), "", contractRel)
-	sys, prompt := BuildContractPrompt(e.RepoPath, e.Config, task, contractRel)
+	sys, prompt := BuildContractPrompt(workDir, e.Config, task, contractRel, lessons)
 
-	res, err := e.invokeStageAgent(ctx, task.ID, string(store.StageContract), stageCfg, sys, prompt, true)
+	res, err := e.invokeStageAgent(ctx, workDir, task.ID, string(store.StageContract), stageCfg, sys, prompt, true)
 	if err != nil {
 		return "", fmt.Errorf("contract stage failed: %w", err)
 	}
@@ -224,7 +257,7 @@ func (e *Engine) runContractStage(ctx context.Context, task *store.Task, contrac
 	return string(finalContract), nil
 }
 
-func (e *Engine) runRedStage(ctx context.Context, task *store.Task, contract, runDir string) (string, error) {
+func (e *Engine) runRedStage(ctx context.Context, workDir string, task *store.Task, contract, runDir string, lessons []store.Lesson) (string, error) {
 	stageCfg := e.stageForTask(task, e.Config.Stages.Red)
 	_ = e.Store.UpdateStage(task.ID, string(store.StageRed), "", "")
 
@@ -234,8 +267,8 @@ func (e *Engine) runRedStage(ctx context.Context, task *store.Task, contract, ru
 	}
 	prevFeedback := ""
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		sys, prompt := BuildRedPrompt(e.RepoPath, e.Config, task, contract, prevFeedback)
-		res, err := e.invokeStageAgent(ctx, task.ID, string(store.StageRed), stageCfg, sys, prompt, false)
+		sys, prompt := BuildRedPrompt(workDir, e.Config, task, contract, prevFeedback, lessons)
+		res, err := e.invokeStageAgent(ctx, workDir, task.ID, string(store.StageRed), stageCfg, sys, prompt, false)
 		writeRunArtifact(runDir, fmt.Sprintf("01-red-attempt-%d.log", attempt), res.Output)
 		if err != nil {
 			prevFeedback = err.Error()
@@ -246,17 +279,22 @@ func (e *Engine) runRedStage(ctx context.Context, task *store.Task, contract, ru
 		if strings.TrimSpace(e.Config.Gates.TestCmd) == "" {
 			return "", fmt.Errorf("gates.test_cmd is empty")
 		}
-		out, code, gateErr := e.RunGate(ctx, e.RepoPath, e.Config.Gates.TestCmd)
+		out, code, gateErr := e.RunGate(ctx, workDir, e.Config.Gates.TestCmd)
 		writeRunArtifact(runDir, fmt.Sprintf("01-red-gate-%d.log", attempt), out)
 		if code != 0 || gateErr != nil {
+			compressed, saved := e.compressForStage(out)
+			msg := fmt.Sprintf("Red gate verified failing tests (exit %d)", code)
+			if saved > 0 {
+				msg += fmt.Sprintf(" [compressed -%d tok]", saved)
+			}
 			e.emit(Event{
 				Kind:    EventGateResult,
 				TaskID:  task.ID,
 				Stage:   string(store.StageRed),
 				Outcome: "passed",
-				Message: fmt.Sprintf("Red gate verified failing tests (exit %d)", code),
+				Message: msg,
 			})
-			return out, nil
+			return compressed, nil
 		}
 		prevFeedback = "Tests passed immediately (exit 0) instead of failing. Write assertions for unimplemented behavior."
 		e.emit(Event{
@@ -270,7 +308,7 @@ func (e *Engine) runRedStage(ctx context.Context, task *store.Task, contract, ru
 	return "", fmt.Errorf("red stage failed to produce a failing test after %d attempts", maxRetries)
 }
 
-func (e *Engine) runGreenStage(ctx context.Context, task *store.Task, contract, feedback, runDir string) (string, error) {
+func (e *Engine) runGreenStage(ctx context.Context, workDir string, task *store.Task, contract, feedback, runDir string, lessons []store.Lesson) (string, error) {
 	stageCfg := e.stageForTask(task, e.Config.Stages.Green)
 	_ = e.Store.UpdateStage(task.ID, string(store.StageGreen), "", "")
 
@@ -280,15 +318,15 @@ func (e *Engine) runGreenStage(ctx context.Context, task *store.Task, contract, 
 	}
 	curFeedback := feedback
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		sys, prompt := BuildGreenPrompt(e.RepoPath, e.Config, task, contract, curFeedback)
-		res, err := e.invokeStageAgent(ctx, task.ID, string(store.StageGreen), stageCfg, sys, prompt, false)
+		sys, prompt := BuildGreenPrompt(workDir, e.Config, task, contract, curFeedback, lessons)
+		res, err := e.invokeStageAgent(ctx, workDir, task.ID, string(store.StageGreen), stageCfg, sys, prompt, false)
 		writeRunArtifact(runDir, fmt.Sprintf("02-green-attempt-%d.log", attempt), res.Output)
 		if err != nil {
 			curFeedback = err.Error()
 			continue
 		}
 
-		allPassed, combinedOut := e.runAllGreenGates(ctx)
+		allPassed, combinedOut := e.runAllGreenGates(ctx, workDir)
 		writeRunArtifact(runDir, fmt.Sprintf("02-green-gate-%d.log", attempt), combinedOut)
 		if allPassed {
 			e.emit(Event{
@@ -300,19 +338,24 @@ func (e *Engine) runGreenStage(ctx context.Context, task *store.Task, contract, 
 			})
 			return combinedOut, nil
 		}
-		curFeedback = combinedOut
+		compressed, saved := e.compressForStage(combinedOut)
+		curFeedback = compressed
+		msg := fmt.Sprintf("Green gate failed on attempt %d; retrying", attempt)
+		if saved > 0 {
+			msg += fmt.Sprintf(" [compressed -%d tok]", saved)
+		}
 		e.emit(Event{
 			Kind:    EventGateResult,
 			TaskID:  task.ID,
 			Stage:   string(store.StageGreen),
 			Outcome: "failed",
-			Message: fmt.Sprintf("Green gate failed on attempt %d; retrying", attempt),
+			Message: msg,
 		})
 	}
 	return "", fmt.Errorf("green stage failed deterministic gates after %d attempts:\n%s", maxRetries, truncate(curFeedback, 1200))
 }
 
-func (e *Engine) runAllGreenGates(ctx context.Context) (bool, string) {
+func (e *Engine) runAllGreenGates(ctx context.Context, workDir string) (bool, string) {
 	gates := []struct {
 		name string
 		cmd  string
@@ -328,7 +371,7 @@ func (e *Engine) runAllGreenGates(ctx context.Context) (bool, string) {
 		if strings.TrimSpace(g.cmd) == "" {
 			continue
 		}
-		out, code, err := e.RunGate(ctx, e.RepoPath, g.cmd)
+		out, code, err := e.RunGate(ctx, workDir, g.cmd)
 		fmt.Fprintf(&b, "$ %s (exit %d)\n%s\n\n", g.cmd, code, out)
 		if code != 0 || err != nil {
 			return false, b.String()
@@ -337,20 +380,20 @@ func (e *Engine) runAllGreenGates(ctx context.Context) (bool, string) {
 	return true, b.String()
 }
 
-func (e *Engine) runAuditStage(ctx context.Context, task *store.Task, contract, gateOut, runDir string) (bool, []string, error) {
+func (e *Engine) runAuditStage(ctx context.Context, workDir string, task *store.Task, contract, gateOut, runDir string) (bool, []string, error) {
 	stageCfg := e.stageForTask(task, e.Config.Stages.Audit)
 	_ = e.Store.UpdateStage(task.ID, string(store.StageAudit), "", "")
 
 	diff := "(no git diff)"
-	if gitops.IsGitRepo(ctx, e.RepoPath) {
-		if d, err := gitops.Diff(ctx, e.RepoPath); err == nil && strings.TrimSpace(d) != "" {
+	if gitops.IsGitRepo(ctx, workDir) {
+		if d, err := gitops.Diff(ctx, workDir); err == nil && strings.TrimSpace(d) != "" {
 			diff = d
 		}
 	}
 	writeRunArtifact(runDir, "03-diff.patch", diff)
 
-	sys, prompt := BuildAuditPrompt(e.RepoPath, e.Config, task, contract, diff, gateOut)
-	res, err := e.invokeStageAgent(ctx, task.ID, string(store.StageAudit), stageCfg, sys, prompt, true)
+	sys, prompt := BuildAuditPrompt(workDir, e.Config, task, contract, diff, gateOut)
+	res, err := e.invokeStageAgent(ctx, workDir, task.ID, string(store.StageAudit), stageCfg, sys, prompt, true)
 	writeRunArtifact(runDir, "03-audit.log", res.Output)
 	if err != nil {
 		return false, nil, fmt.Errorf("audit stage failed: %w", err)
@@ -380,12 +423,12 @@ func (e *Engine) runAuditStage(ctx context.Context, task *store.Task, contract, 
 	return false, verdict.Violations, nil
 }
 
-func (e *Engine) runCommitStage(ctx context.Context, task *store.Task, useGit bool, runDir string) (string, error) {
+func (e *Engine) runCommitStage(ctx context.Context, workDir string, task *store.Task, useGit bool, runDir string) (string, error) {
 	_ = e.Store.UpdateStage(task.ID, string(store.StageCommit), "", "")
 	if !useGit {
 		return "no-git", nil
 	}
-	dirty, err := gitops.IsDirty(ctx, e.RepoPath)
+	dirty, err := gitops.IsDirty(ctx, workDir)
 	if err != nil || !dirty {
 		return "no-changes", nil
 	}
@@ -402,9 +445,9 @@ func (e *Engine) runCommitStage(ctx context.Context, task *store.Task, useGit bo
 
 	stageCfg := e.stageForTask(task, e.Config.Stages.Commit)
 	if stageCfg.Driver != "" {
-		diff, _ := gitops.Diff(ctx, e.RepoPath)
+		diff, _ := gitops.Diff(ctx, workDir)
 		sys, prompt := BuildCommitPrompt(task, diff)
-		if res, err := e.invokeStageAgent(ctx, task.ID, string(store.StageCommit), stageCfg, sys, prompt, true); err == nil {
+		if res, err := e.invokeStageAgent(ctx, workDir, task.ID, string(store.StageCommit), stageCfg, sys, prompt, true); err == nil {
 			line := strings.TrimSpace(strings.Split(res.Output, "\n")[0])
 			line = strings.Trim(line, "`\"'")
 			if line != "" && len(line) <= 90 {
@@ -413,7 +456,7 @@ func (e *Engine) runCommitStage(ctx context.Context, task *store.Task, useGit bo
 		}
 	}
 
-	sha, err := gitops.CommitAll(ctx, e.RepoPath, msg)
+	sha, err := gitops.CommitAll(ctx, workDir, msg)
 	if err != nil {
 		return "", fmt.Errorf("commit stage: %w", err)
 	}
@@ -421,7 +464,7 @@ func (e *Engine) runCommitStage(ctx context.Context, task *store.Task, useGit bo
 	return sha, nil
 }
 
-func (e *Engine) invokeStageAgent(ctx context.Context, taskID, stage string, cfg config.StageConfig, sysPrompt, prompt string, readOnly bool) (driver.Result, error) {
+func (e *Engine) invokeStageAgent(ctx context.Context, workDir, taskID, stage string, cfg config.StageConfig, sysPrompt, prompt string, readOnly bool) (driver.Result, error) {
 	drv, err := e.ResolveDriver(cfg.Driver)
 	if err != nil {
 		return driver.Result{}, err
@@ -437,7 +480,7 @@ func (e *Engine) invokeStageAgent(ctx context.Context, taskID, stage string, cfg
 	})
 
 	var fl *lock.FileLock
-	if drv.UsesLocalOllama() && e.Config.Hardware.LockOllama && e.LockPath != "" {
+	if drv.UsesLocalOllamaFor(cfg.Model) && e.Config.Hardware.LockOllama && e.LockPath != "" {
 		fl = lock.New(e.LockPath)
 		if err := fl.Acquire(ctx, lock.Holder{
 			Project: e.Config.Project.Name,
@@ -452,7 +495,7 @@ func (e *Engine) invokeStageAgent(ctx context.Context, taskID, stage string, cfg
 
 	start := time.Now()
 	res, err := drv.Run(ctx, driver.Request{
-		WorkDir:      e.RepoPath,
+		WorkDir:      workDir,
 		Model:        cfg.Model,
 		SystemPrompt: sysPrompt,
 		Prompt:       prompt,
@@ -486,6 +529,13 @@ func (e *Engine) invokeStageAgent(ctx context.Context, taskID, stage string, cfg
 		DurationMs: duration.Milliseconds(),
 	})
 	return res, err
+}
+
+func (e *Engine) compressForStage(raw string) (string, int) {
+	if !e.Config.Hardware.CompressOutput {
+		return raw, 0
+	}
+	return ctxbudget.CompressOutput(raw, e.Config.Hardware.MaxOutputTokens)
 }
 
 func (e *Engine) stageForTask(task *store.Task, base config.StageConfig) config.StageConfig {

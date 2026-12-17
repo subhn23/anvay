@@ -17,8 +17,9 @@ type stubDriver struct {
 	onRun   func(req driver.Request) (driver.Result, error)
 }
 
-func (d *stubDriver) Name() string          { return d.name }
-func (d *stubDriver) UsesLocalOllama() bool { return false }
+func (d *stubDriver) Name() string                      { return d.name }
+func (d *stubDriver) UsesLocalOllama() bool             { return false }
+func (d *stubDriver) UsesLocalOllamaFor(_ string) bool  { return false }
 func (d *stubDriver) Available() (string, bool) {
 	return "mock", true
 }

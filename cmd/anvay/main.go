@@ -18,7 +18,9 @@ import (
 	"github.com/subhn23/anvay/internal/daemon"
 	"github.com/subhn23/anvay/internal/driver"
 	"github.com/subhn23/anvay/internal/lock"
+	"github.com/subhn23/anvay/internal/mcp"
 	"github.com/subhn23/anvay/internal/pipeline"
+	"github.com/subhn23/anvay/internal/scaffold"
 	"github.com/subhn23/anvay/internal/store"
 	"github.com/subhn23/anvay/internal/tui"
 )
@@ -52,10 +54,16 @@ func main() {
 		err = runDaemon(args)
 	case "init":
 		err = runInit(args)
+	case "scaffold":
+		err = runScaffold(args)
+	case "mcp":
+		err = runMCP(args)
 	case "project":
 		err = runProject(args)
 	case "task":
 		err = runTask(args)
+	case "lesson":
+		err = runLesson(args)
 	case "run":
 		err = runOnce(args)
 	case "doctor":
@@ -228,50 +236,63 @@ func runInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 	name := fs.String("name", "", "project name override")
 	prio := fs.Int("priority", 10, "queue priority (lower runs first)")
+	withAgents := fs.Bool("scaffold", true, "scaffold .mcp.json, opencode.json, and .anvay/AGENT_FLOW.md")
 	_ = fs.Parse(args)
 
 	repoPath := "."
 	if fs.NArg() > 0 {
 		repoPath = fs.Arg(0)
 	}
-	abs, err := filepath.Abs(repoPath)
+	res, err := scaffold.Apply(scaffold.Options{
+		RepoPath:       repoPath,
+		WithMCP:        *withAgents,
+		WithOpenCode:   *withAgents,
+		WithGitIgnore:  true,
+		WithAgentGuide: true,
+		RegisterGlobal: true,
+		Priority:       *prio,
+		NameOverride:   *name,
+	})
 	if err != nil {
 		return err
 	}
-
-	cfgPath := config.RepoConfigPath(abs)
-	if _, err := os.Stat(cfgPath); os.IsNotExist(err) {
-		cfg := config.DetectRepoConfig(abs)
-		if *name != "" {
-			cfg.Project.Name = *name
-		}
-		if err := config.SaveRepoConfig(abs, cfg); err != nil {
-			return err
-		}
-		fmt.Printf("Created %s (stack=%s, anchors=%v)\n", cfgPath, cfg.Project.Stack, cfg.Anchors)
-	} else {
-		fmt.Printf("Using existing %s\n", cfgPath)
-	}
-
-	st, err := store.Open(config.RepoDBPath(abs))
-	if err != nil {
-		return err
-	}
-	_ = st.Close()
-
-	cfg, err := config.LoadRepoConfig(abs)
-	if err != nil {
-		return err
-	}
-	projName := cfg.Project.Name
-	if *name != "" {
-		projName = *name
-	}
-	if err := config.RegisterProject(projName, abs, *prio); err != nil {
-		return err
-	}
-	fmt.Printf("Registered project %q (%s)\n", projName, abs)
+	fmt.Printf("Initialized %q (stack=%s, files=%d)\n", res.Config.Project.Name, res.Config.Project.Stack, len(res.FilesTouched))
 	return nil
+}
+
+func runScaffold(args []string) error {
+	fs := flag.NewFlagSet("scaffold", flag.ExitOnError)
+	dir := fs.String("dir", ".", "repo path")
+	withMCP := fs.Bool("mcp", true, "create/merge .mcp.json for claude/pi")
+	withOC := fs.Bool("opencode", true, "create/merge opencode.json for OpenCode")
+	register := fs.Bool("register", true, "register project globally")
+	_ = fs.Parse(args)
+
+	res, err := scaffold.Apply(scaffold.Options{
+		RepoPath:       *dir,
+		WithMCP:        *withMCP,
+		WithOpenCode:   *withOC,
+		WithGitIgnore:  true,
+		WithAgentGuide: true,
+		RegisterGlobal: *register,
+		Priority:       10,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Scaffolded %q (%s):\n", res.Config.Project.Name, res.Config.Project.Stack)
+	for _, f := range res.FilesTouched {
+		fmt.Printf("  - %s\n", f)
+	}
+	return nil
+}
+
+func runMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	dir := fs.String("dir", ".", "repo path")
+	_ = fs.Parse(args)
+	srv := mcp.NewServer(*dir)
+	return srv.Serve(os.Stdin, os.Stdout)
 }
 
 func runProject(args []string) error {
@@ -473,8 +494,74 @@ func runTask(args []string) error {
 		defer st.Close()
 		return st.ReopenTask(fs.Arg(0))
 
+	case "note":
+		fs := flag.NewFlagSet("task note", flag.ExitOnError)
+		dir := fs.String("dir", repoPath, "repo path")
+		_ = fs.Parse(rest)
+		if fs.NArg() < 2 {
+			return fmt.Errorf("usage: anvay task note <id> <text>")
+		}
+		st, err := store.Open(config.RepoDBPath(*dir))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		return st.AppendTaskNote(fs.Arg(0), strings.Join(fs.Args()[1:], " "))
+
 	default:
 		return fmt.Errorf("unknown task subcommand %q", sub)
+	}
+}
+
+func runLesson(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: anvay lesson <add|list>")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("lesson add", flag.ExitOnError)
+		dir := fs.String("dir", ".", "repo path")
+		module := fs.String("module", "", "module name")
+		taskID := fs.String("task", "", "task id")
+		_ = fs.Parse(args[1:])
+		content := strings.Join(fs.Args(), " ")
+		st, err := store.Open(config.RepoDBPath(*dir))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		l, err := st.AddLesson(*module, *taskID, content)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Recorded lesson #%d [%s]\n", l.ID, l.Module)
+		return nil
+	case "list":
+		fs := flag.NewFlagSet("lesson list", flag.ExitOnError)
+		dir := fs.String("dir", ".", "repo path")
+		module := fs.String("module", "", "module filter")
+		asJSON := fs.Bool("json", false, "output JSON")
+		_ = fs.Parse(args[1:])
+		st, err := store.Open(config.RepoDBPath(*dir))
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		lessons, err := st.ListLessons(*module, 30)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(lessons, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		}
+		for _, l := range lessons {
+			fmt.Printf("#%-3d [%-10s] %s\n", l.ID, l.Module, l.Content)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown lesson subcommand %q", args[0])
 	}
 }
 
@@ -523,7 +610,7 @@ func runOnce(args []string) error {
 func runDoctor() {
 	fmt.Println("Anvay Environment Doctor")
 	fmt.Println("------------------------")
-	for _, bin := range []string{"pi", "omp", "claude", "agy", "ollama", "git", "caffeinate"} {
+	for _, bin := range []string{"pi", "omp", "opencode", "claude", "agy", "ollama", "git", "caffeinate"} {
 		if p, ok := driver.FindBinary(bin); ok {
 			fmt.Printf("  [OK]   %-10s -> %s\n", bin, p)
 		} else {
@@ -578,11 +665,14 @@ Usage:
   anvay stop                   Gracefully stop the background daemon
   anvay pause | resume         Pause or resume task execution
   anvay status [--json]        Inspect daemon, Ollama lock, and project queues
-  anvay init [path]            Initialize .anvay/ in a repo and register it globally
+  anvay init [path]            Initialize .anvay/ + MCP/agent scaffolding & register
+  anvay scaffold [--dir .]     Scaffold .mcp.json, opencode.json, AGENT_FLOW.md
+  anvay mcp [--dir .]          Run stdio MCP server for pi/omp/opencode/claude/agy
   anvay project <list|enable|disable>
-  anvay task <add|list|show|next|close|block|unblock> [--json]
+  anvay task <add|list|show|next|note|close|block|unblock> [--json]
+  anvay lesson <add|list>      Capture & query module knowledge across sessions
   anvay run [--dir .] [id]     Execute one task directly in foreground
-  anvay doctor                 Check pi, omp, claude, agy, ollama, git, and lock status
+  anvay doctor                 Check pi, omp, opencode, claude, agy, ollama, git
 `)
 }
 

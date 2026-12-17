@@ -217,19 +217,22 @@ type GatesConfig struct {
 	BuildCmd     string `yaml:"build_cmd,omitempty" json:"build_cmd"`
 }
 
-// GitConfig controls branch isolation and commit behavior.
+// GitConfig controls branch/worktree isolation and commit behavior.
 type GitConfig struct {
 	IsolatedBranch bool   `yaml:"isolated_branch" json:"isolated_branch"`
+	UseWorktree    bool   `yaml:"use_worktree,omitempty" json:"use_worktree"`
 	BaseBranch     string `yaml:"base_branch" json:"base_branch"`
 	AutoMerge      bool   `yaml:"auto_merge" json:"auto_merge"`
 	CommitPrefix   string `yaml:"commit_prefix,omitempty" json:"commit_prefix"`
 }
 
-// HardwareConfig protects local unified memory and unattended execution.
+// HardwareConfig protects local unified memory, context budgets, and unattended execution.
 type HardwareConfig struct {
 	LockOllama      bool `yaml:"lock_ollama" json:"lock_ollama"`
 	MaxLoadedModels int  `yaml:"max_loaded_models" json:"max_loaded_models"`
 	PreventSleep    bool `yaml:"prevent_sleep" json:"prevent_sleep"`
+	CompressOutput  bool `yaml:"compress_output" json:"compress_output"`
+	MaxOutputTokens int  `yaml:"max_output_tokens,omitempty" json:"max_output_tokens"`
 }
 
 // StagesConfig maps each role-isolated TDD stage to its driver & model.
@@ -322,6 +325,9 @@ func applyRepoDefaults(cfg *RepoConfig, repoPath string) {
 	}
 	if cfg.Hardware.MaxLoadedModels == 0 {
 		cfg.Hardware.MaxLoadedModels = 1
+	}
+	if cfg.Hardware.MaxOutputTokens == 0 {
+		cfg.Hardware.MaxOutputTokens = 2500
 	}
 	if cfg.Stages.Contract.TimeoutSec == 0 {
 		cfg.Stages.Contract.TimeoutSec = 300
@@ -443,6 +449,8 @@ func DetectRepoConfig(repoPath string) *RepoConfig {
 			LockOllama:      true,
 			MaxLoadedModels: 1,
 			PreventSleep:    true,
+			CompressOutput:  true,
+			MaxOutputTokens: 2500,
 		},
 	}
 	return cfg

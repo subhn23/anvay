@@ -93,7 +93,7 @@ func NewModel(client *daemon.Client, subCh <-chan daemon.ServerMessage, closeFn 
 	inputs[2] = textinput.New()
 	inputs[2].Placeholder = "Short description / acceptance criteria"
 	inputs[3] = textinput.New()
-	inputs[3].Placeholder = "Driver override (optional: pi | omp | claude | agy)"
+	inputs[3].Placeholder = "Driver override (optional: pi | omp | opencode | claude | agy)"
 
 	return Model{
 		client:   client,
