@@ -4,6 +4,14 @@
 
 It is designed for constrained local hardware (such as a 24 GB Apple Silicon Mac running Ollama) **and** mixed cloud/local harnesses—supporting **`pi`**, **`omp`**, **`opencode`**, **`claude`**, and **`agy`** behind one standard, repo-local workflow.
 
+## Screenshots
+
+Rendered from the TUI with made-up projects and tasks.
+
+**Terminal UI during the Green stage**
+
+<img src="docs/screenshots/tui.png" width="800" alt="Terminal UI during the Green stage">
+
 ## Why `anvay`
 
 Instead of compressing long conversations inside a single session where assumptions bleed across roles, `anvay` runs every task through **5 air-gapped, serial stages** with deterministic shell gates:
